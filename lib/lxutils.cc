@@ -38,6 +38,9 @@
 #include <iostream>
 #include <cstring>
 #include <filesystem>
+#include <algorithm>
+#include <vector>
+#include <string>
 #include"../../lunasvg/include/lunasvg.h"
 
 using namespace lunasvg;
@@ -797,113 +800,228 @@ lxLaunchDefaultApplication(lxString cmd)
 bool
 lxUnzipDir(const lxString &in_filename, const lxString &out_dirname)
 {
+  unzFile uzf = unzOpen (in_filename.c_str ());
 
- char fname[1024];
- unzFile uzf = unzOpen (in_filename.c_str ());
+  if (uzf == NULL)
+    return 1;
 
- if (uzf != NULL)
-  {
-   if (unzGoToFirstFile (uzf) == UNZ_OK)
-    {
-     do
-      {
-       unz_file_info finfo;
-       unzGetCurrentFileInfo (uzf, &finfo, fname, 1024, NULL, 0, NULL, 0);
+  bool error = false;
+  fs::path outdir (out_dirname.c_str ());
 
-       char *buff = (char *) malloc (finfo.uncompressed_size);
-       unzOpenCurrentFile (uzf);
-       unzReadCurrentFile (uzf, buff, finfo.uncompressed_size);
-       unzCloseCurrentFile (uzf);
+  if (unzGoToFirstFile (uzf) == UNZ_OK)
+   {
+    do
+     {
+      unz_file_info finfo;
+      char fname[1024];
 
-       lxString dname = out_dirname;
-       dname += dirname (fname);
+      fname[0] = 0;
+      if (unzGetCurrentFileInfo (uzf, &finfo, fname, sizeof (fname) - 1, NULL, 0, NULL, 0) != UNZ_OK)
+       {
+        error = true;
+        break;
+       }
+      fname[sizeof (fname) - 1] = 0;
 
-       if (dname.length () > 0)
-        {
-         lxCreateDir (dname);
-        }
+      // Normalize path separators and avoid absolute paths escaping out_dirname
+      std::string entry (fname);
+      for (char &c : entry)
+       {
+        if (c == '\\')
+          c = '/';
+       }
+      while (!entry.empty () && entry[0] == '/')
+        entry.erase (0, 1);
 
-       lxString name = out_dirname;
-       name += fname;
+      if (entry.empty ())
+        continue;
 
-       FILE * fout = fopen (name.c_str (), "w");
-       if (fout)
-        {
-         fwrite (buff, finfo.uncompressed_size, 1, fout);
-         fclose (fout);
-        }
-       free (buff);
-      }
-     while (unzGoToNextFile (uzf) == UNZ_OK);
-    }
+      bool is_dir = (entry.back () == '/') ||
+                    ((finfo.external_fa & 0x10) != 0) ||
+                    (((finfo.external_fa >> 16) & 0170000) == 0040000);
 
-   unzClose (uzf);
-  }
+      fs::path target = outdir / fs::path (entry);
+      std::error_code ec;
 
- return 0;
+      if (is_dir)
+       {
+        fs::create_directories (target, ec);
+        if (ec)
+          error = true;
+        continue;
+       }
+
+      if (!target.parent_path ().empty ())
+       {
+        fs::create_directories (target.parent_path (), ec);
+        if (ec)
+         {
+          error = true;
+          continue;
+         }
+       }
+
+      if (unzOpenCurrentFile (uzf) != UNZ_OK)
+       {
+        error = true;
+        continue;
+       }
+
+      FILE * fout = fopen (target.c_str (), "wb");
+      if (fout == NULL)
+       {
+        error = true;
+       }
+      else
+       {
+        char buff[8192];
+        int n;
+        while ((n = unzReadCurrentFile (uzf, buff, sizeof (buff))) > 0)
+         {
+          if (fwrite (buff, 1, n, fout) != (size_t) n)
+           {
+            error = true;
+            break;
+           }
+         }
+        if (n < 0)
+          error = true;
+        fclose (fout);
+       }
+
+      if (unzCloseCurrentFile (uzf) != UNZ_OK)
+        error = true;
+     }
+    while (unzGoToNextFile (uzf) == UNZ_OK);
+   }
+  else
+   {
+    error = true;
+   }
+
+  unzClose (uzf);
+
+  return error;
 }
 
 bool
 lxZipDir(const lxString &in_dirname, const lxString &out_filename)
 {
- lxStringList paths = lxListDirRec (in_dirname);
+  std::string root_str (in_dirname.c_str ());
 
- lxString dname = basename (in_dirname.substr (0, in_dirname.length () - 1));
+  while (root_str.size () > 1 && (root_str.back () == '/' || root_str.back () == '\\'))
+    root_str.pop_back ();
 
- if (paths.GetLinesCount () == 0)
+  fs::path root (root_str);
+  std::error_code ec;
+
+  if (root_str.empty () || !fs::is_directory (root, ec))
+    return 1;
+
+  std::string dname = root.filename ().string ();
+  if (dname.empty ())
+    return 1;
+
+  std::vector<fs::path> entries;
+  fs::recursive_directory_iterator it (root, fs::directory_options::skip_permission_denied, ec);
+  fs::recursive_directory_iterator end;
+
+  for (; !ec && it != end; it.increment (ec))
+    entries.push_back (it->path ());
+
+  std::sort (entries.begin (), entries.end (), [](const fs::path & a, const fs::path & b)
   {
-   return 1;
-  }
+    return a.generic_string () < b.generic_string ();
+  });
 
+  zipFile zf = zipOpen (out_filename.c_str (), APPEND_STATUS_CREATE);
+  if (zf == NULL)
+   {
+    return 1;
+   }
 
- zipFile zf = zipOpen (out_filename.c_str (), APPEND_STATUS_CREATE);
- if (zf == NULL)
+  bool _return = true;
+
+  auto addDir = [&](const std::string & name) -> bool
   {
-   return 1;
-  }
+    zip_fileinfo zfi = {0};
+    zfi.external_fa = 0x41ED0010; // (0040755 << 16) | directory attribute
 
- bool _return = true;
+    if (0 == zipOpenNewFileInZip (zf, name.c_str (), &zfi, NULL, 0, NULL, 0, NULL, Z_DEFLATED, Z_DEFAULT_COMPRESSION))
+     {
+      if (zipCloseFileInZip (zf))
+        return false;
+      return true;
+     }
+    return false;
+  };
 
+  // Add the root directory entry
+  if (!addDir (dname + "/"))
+    _return = false;
 
- for (size_t i = 0; i < paths.GetLinesCount (); i++)
-  {
-   FILE * file = fopen (paths.GetLine (i).c_str (), "r");
-   if (file)
-    {
-     fseek (file, 0, SEEK_END);
-     long size = ftell (file);
-     fseek (file, 0, SEEK_SET);
+  for (size_t i = 0; i < entries.size (); i++)
+   {
+    fs::path relative = entries[i].lexically_relative (root);
+    if (relative.empty ())
+      continue;
 
-     char * buffer = (char*) malloc (size);
-     if (size == 0 || fread (buffer, size, 1, file))
-      {
-       zip_fileinfo zfi = {0};
-       lxString fileName = dname + paths.GetLine (i).substr (in_dirname.length (), paths.GetLine (i).length () - in_dirname.length ());
+    std::string fileName = dname + "/" + relative.generic_string ();
 
-       if (0 == zipOpenNewFileInZip (zf, fileName.c_str (), &zfi, NULL, 0, NULL, 0, NULL, Z_DEFLATED, Z_DEFAULT_COMPRESSION))
-        {
-         if (zipWriteInFileInZip (zf, size == 0 ? "" : buffer, size))
+    if (fs::is_directory (entries[i], ec))
+     {
+      if (!addDir (fileName + "/"))
+        _return = false;
+      continue;
+     }
+
+    if (!fs::is_regular_file (entries[i], ec))
+      continue;
+
+    FILE * file = fopen (entries[i].c_str (), "rb");
+    if (file)
+     {
+      fseek (file, 0, SEEK_END);
+      long size = ftell (file);
+      fseek (file, 0, SEEK_SET);
+
+      char * buffer = (size > 0) ? (char*) malloc (size) : NULL;
+      if (size >= 0 && (size == 0 || fread (buffer, size, 1, file) == 1))
+       {
+        zip_fileinfo zfi = {0};
+
+        if (0 == zipOpenNewFileInZip (zf, fileName.c_str (), &zfi, NULL, 0, NULL, 0, NULL, Z_DEFLATED, Z_DEFAULT_COMPRESSION))
+         {
+          if (zipWriteInFileInZip (zf, size == 0 ? "" : buffer, size))
+            _return = false;
+
+          if (zipCloseFileInZip (zf))
+            _return = false;
+         }
+        else
+         {
           _return = false;
+         }
+       }
+      else
+       {
+        _return = false;
+       }
 
-         if (zipCloseFileInZip (zf))
-          _return = false;
+      free (buffer);
+      fclose (file);
+      continue;
+     }
 
-         fclose (file);
-         free (buffer);
-         continue;
-        }
-      }
-     fclose (file);
-    }
-   _return = false;
-  }
+    _return = false;
+   }
 
- if (zipClose (zf, NULL))
-  return 3;
+  if (zipClose (zf, NULL))
+    return 3;
 
- if (!_return)
-  return 4;
- return 0;
+  if (!_return)
+    return 4;
+  return 0;
 
 }
 
